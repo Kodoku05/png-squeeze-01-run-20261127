@@ -34,7 +34,9 @@ function decode(file) {
   const b = channels[ct], stride = w * b;
   const raw = inflateSync(Buffer.concat(chunks));
   if (raw.length !== h * (stride + 1)) throw Error('Invalid scanlines');
-  const s = new Uint8Array(h * stride);
+  // Compact scanlines in place. Each output byte precedes its unread source,
+  // while previous rows already occupy their final unfiltered positions.
+  const s = raw.subarray(0, h * stride);
   for (let y = 0; y < h; y++) {
     const pos = y * stride, off = y * (stride + 1), t = raw[off];
     if (t > 4) throw Error('Invalid filter');
@@ -185,7 +187,7 @@ async function refine(f, w, h) {
   const stride = w*f.bpp, step = stride+1, raw = Buffer.alloc(step*h);
   const samples=Buffer.from(f.samples.buffer,f.samples.byteOffset,f.samples.length);
   const rows = Array.from({length:5}, () => Buffer.alloc(step));
-  let previousWinner=0;
+  let previousWinner=0, rowsSinceDrain=0;
   for (let y = 0; y < h; y++) {
     const at = y*step, dictionary = raw.subarray(Math.max(0,at-16384),at);
     if(at>=16384+step && samples.subarray(y*stride,(y+1)*stride).equals(samples.subarray((y-1)*stride,y*stride)) && samples.subarray((y-1)*stride,y*stride).equals(samples.subarray((y-2)*stride,(y-1)*stride)) && dictionary.equals(raw.subarray(at-step-16384,at-step))){
@@ -199,7 +201,9 @@ async function refine(f, w, h) {
     }
     raw.set(rows[winner],at);
     previousWinner=winner;
-    if((y&63)===63)await new Promise(resolve=>setImmediate(resolve));
+    // Bound pending native close callbacks by evaluated work, including when
+    // repeated-row shortcuts happen to skip a fixed row-number boundary.
+    if(++rowsSinceDrain===16){rowsSinceDrain=0;await new Promise(resolve=>setImmediate(resolve));}
   }
   return raw;
 }
@@ -414,7 +418,7 @@ function matchTable(raw,seeds) {
   for(let i=0;i<8;i++){rolling=(Math.imul(rolling,31)+(raw[i]??0))>>>0;if(i<7)factor=Math.imul(factor,31);}
   for(let p=n-1;p>=0;p--)runs[p]=p+1<n && raw[p]===raw[p+1]?Math.min(258,runs[p+1]+1):1;
   // Native seeds supply long matches; keep additional collision searches short.
-  const chain=16;
+  const chain=n<=1200000?32:16;
   let oldLen=0,oldDist=0,runStart=0;
   for(let p=0;p+2<n;p++){
     if(p>0 && raw[p]!==raw[p-1])runStart=p;
@@ -574,7 +578,7 @@ function splitBlocks(tokens) {
     ls[i]=d[i]?lenSymbol[v[i]]:v[i];
     if(d[i]){ds[i]=distSymbol[d[i]];extra[i]=lenExtra[v[i]]+distExtra[d[i]];}
   }
-  const step=Math.max(512,Math.floor(count/192)), boundaries=[0];
+  const step=Math.max(256,Math.floor(count/384)), boundaries=[0];
   for(let i=step;i<count;i+=step)boundaries.push(i);
   boundaries.push(count);
   // Histograms at candidate boundaries make evaluating a split independent of bytes.
@@ -659,8 +663,8 @@ function emitDeflate(raw,tokens,blocks) {
 function customDeflate(raw,seeds) {
   if(raw.length===0)return emitDeflate(raw,{v:[],d:[],count:0},[{mode:1,start:0,end:0}]);
   const m=matchTable(raw,seeds);let tokens=greedy(raw,m),previousLL=null,previousDD=null;
-  // Two passes retain large-image quality while bounding the whole-set wall.
-  const iterations=2;
+  // Small filtered streams can afford one additional cached-match DP pass.
+  const iterations=raw.length<=1200000?3:2;
   for(let i=0;i<iterations;i++){
     const f=frequencies(tokens);
     function entropy(freq){
