@@ -1,9 +1,17 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { inflateSync, deflateSync, constants } from 'node:zlib';
+import { inflateSync, deflateSync, deflateRawSync, constants } from 'node:zlib';
 
 // All searches are bounded by input sizes. No timing, randomness, or external tools.
 const channels = [1, 0, 3, 1, 2, 0, 4];
+const workspace=new Map();
+let workspaceCapacity=0;
+function buffer(name,n,Type){
+  if(n>65536 && !name.startsWith('tokens'))n=Math.max(n,workspaceCapacity);
+  let value=workspace.get(name);
+  if(!value || value.length<n){value=new Type(n);workspace.set(name,value);}
+  return value;
+}
 function predict(a, b, c) {
   const x = b - c, y = a - c;
   const aa = Math.abs(x), bb = Math.abs(y), cc = Math.abs(x + y);
@@ -119,7 +127,7 @@ function forms(rgba) {
     }
   }
   const result = [];
-  if (counts) {
+  if (counts && !(grey && opaque)) {
     const entries = [...counts].map(([v, count]) => ({v, count, r: Math.floor(v / 16777216), g: (v >>> 16) & 255, b: (v >>> 8) & 255, a: v & 255}));
     for (let order = 0; order < 2; order++) {
       const sorted = entries.slice().sort((x,y) => (x.a === 255) - (y.a === 255) || (x.a !== 255 ? x.a - y.a : 0) || (order === 0 ? y.count - x.count : (299*x.r+587*x.g+114*x.b)-(299*y.r+587*y.g+114*y.b)) || x.v-y.v);
@@ -131,11 +139,14 @@ function forms(rgba) {
       for (let i = 0; i < samples.length; i++) samples[i] = lookup.get(rgba[i*4]*16777216+rgba[i*4+1]*65536+rgba[i*4+2]*256+rgba[i*4+3]);
       result.push({ct:3, bpp:1, samples, palette, alpha});
     }
+    if(!grey)return result;
   }
   const keyed = !opaque && keyOK;
   const ct = grey ? (opaque || keyed ? 0 : 4) : (opaque || keyed ? 2 : 6), bpp = channels[ct];
   let alpha = null;
   if (keyed) alpha = grey ? Buffer.from([0,key & 255]) : Buffer.from([0,key>>>16,0,(key>>>8)&255,0,key&255]);
+  // RGBA is already in the required order, and filtering never mutates it.
+  if(ct===6){result.push({ct,bpp,samples:rgba,palette:null,alpha:null});return result;}
   const samples = new Uint8Array(rgba.length / 4 * bpp);
   for (let i = 0, o = 0; i < rgba.length; i += 4) {
     samples[o++] = rgba[i];
@@ -148,8 +159,8 @@ function forms(rgba) {
 function overhead(f) { return (f.palette ? f.palette.length+12 : 0) + (f.alpha ? f.alpha.length+12 : 0); }
 function scanFilters(f, w, h) {
   const stride = w * f.bpp, step = stride + 1;
-  const fixed = Array.from({length:5}, () => Buffer.alloc(step*h));
-  const sum = Buffer.alloc(step*h), pairs = Buffer.alloc(step*h);
+  const fixed = Array.from({length:5}, (_,i) => buffer('filter'+i,step*h,Uint8Array).subarray(0,step*h));
+  const sum = buffer('filterSum',step*h,Uint8Array).subarray(0,step*h),pairs=buffer('filterPairs',step*h,Uint8Array).subarray(0,step*h);
   const seen = new Int32Array(65536);
   let stamp = 0;
   for (let y = 0; y < h; y++) {
@@ -170,24 +181,25 @@ function scanFilters(f, w, h) {
   }
   return [...fixed,sum,pairs];
 }
-function refine(f, w, h) {
+async function refine(f, w, h) {
   const stride = w*f.bpp, step = stride+1, raw = Buffer.alloc(step*h);
   const samples=Buffer.from(f.samples.buffer,f.samples.byteOffset,f.samples.length);
   const rows = Array.from({length:5}, () => Buffer.alloc(step));
   let previousWinner=0;
   for (let y = 0; y < h; y++) {
-    const at = y*step, dictionary = raw.subarray(Math.max(0,at-32768),at);
-    if(at>=32768+step && samples.subarray(y*stride,(y+1)*stride).equals(samples.subarray((y-1)*stride,y*stride)) && samples.subarray((y-1)*stride,y*stride).equals(samples.subarray((y-2)*stride,(y-1)*stride)) && dictionary.equals(raw.subarray(at-step-32768,at-step))){
+    const at = y*step, dictionary = raw.subarray(Math.max(0,at-16384),at);
+    if(at>=16384+step && samples.subarray(y*stride,(y+1)*stride).equals(samples.subarray((y-1)*stride,y*stride)) && samples.subarray((y-1)*stride,y*stride).equals(samples.subarray((y-2)*stride,(y-1)*stride)) && dictionary.equals(raw.subarray(at-step-16384,at-step))){
       raw.set(rows[previousWinner],at);continue;
     }
     let winner = 0, cost = Infinity;
     for (let t = 0; t < 5; t++) {
       rowFilter(f.samples,y*stride,stride,f.bpp,y,t,rows[t]);
-      const size = deflateSync(rows[t],{level:4,memLevel:9,dictionary}).length;
+      const size = deflateRawSync(rows[t],{level:3,memLevel:6,dictionary}).length;
       if (size < cost) { cost = size; winner = t; }
     }
     raw.set(rows[winner],at);
     previousWinner=winner;
+    if((y&63)===63)await new Promise(resolve=>setImmediate(resolve));
   }
   return raw;
 }
@@ -207,14 +219,15 @@ for (let d = 1, k = 0; d <= 32768; d++) {
   while (k < 29 && distanceBase[k+1] <= d) k++;
   distSymbol[d] = k; distExtra[d] = distanceBits[k];
 }
+const huffOrder=[],huffWeights=new Float64Array(571),huffParents=new Uint16Array(571),huffDepths=new Uint16Array(571);
 function huffman(freq, limit = 15) {
-  const order = [];
+  const order = huffOrder;order.length=0;
   for (let i = 0; i < freq.length; i++) if (freq[i]) order.push(i);
   const lengths = new Uint8Array(freq.length);
   if (order.length === 0) { lengths[0] = 1; return lengths; }
   if (order.length === 1) { lengths[order[0]] = 1; return lengths; }
   order.sort((a,b) => freq[a]-freq[b] || a-b);
-  const n=order.length,weights=new Float64Array(n*2-1),parent=new Uint16Array(n*2-1),depths=new Uint16Array(n*2-1);
+  const n=order.length,weights=huffWeights,parent=huffParents,depths=huffDepths;depths[n*2-2]=0;
   for(let i=0;i<n;i++)weights[i]=freq[order[i]];
   let a=0,b=n,created=n;
   const take = () => {
@@ -263,13 +276,13 @@ function codes(lengths) {
   return out;
 }
 const codeOrder = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
-function dynamicTree(lf, df) {
+function dynamicTree(lf, df,retain=true) {
   const ll=huffman(lf), dd=huffman(df);
   let nl=286, nd=30;
   while(nl>257 && ll[nl-1]===0)nl--;
   while(nd>1 && dd[nd-1]===0)nd--;
-  const sequence=[...ll.subarray(0,nl),...dd.subarray(0,nd)], runs=[], cf=new Uint32Array(19);
-  function add(sym,extra=0,bits=0){ runs.push([sym,extra,bits]); cf[sym]++; }
+  const sequence=[...ll.subarray(0,nl),...dd.subarray(0,nd)], runs=[], cf=new Uint32Array(19);let extras=0;
+  function add(sym,extra=0,bits=0){if(retain)runs.push([sym,extra,bits]);cf[sym]++;extras+=bits;}
   for(let i=0;i<sequence.length;){
     const v=sequence[i]; let n=1;
     while(i+n<sequence.length && sequence[i+n]===v)n++;
@@ -286,8 +299,8 @@ function dynamicTree(lf, df) {
   }
   const cl=huffman(cf,7); let nc=19;
   while(nc>4 && cl[codeOrder[nc-1]]===0)nc--;
-  let cost=17+3*nc;
-  for(const [s,,bits] of runs)cost+=cl[s]+bits;
+  let cost=17+3*nc+extras;
+  for(let s=0;s<19;s++)cost+=cf[s]*cl[s];
   for(let i=0;i<286;i++)cost+=lf[i]*ll[i];
   for(let i=0;i<30;i++)cost+=df[i]*dd[i];
   return {ll,dd,cl,nl,nd,nc,runs,cost};
@@ -302,27 +315,117 @@ class BitStream {
 }
 const fixedLL=Uint8Array.from({length:288},(_,i)=>i<144?8:i<256?9:i<280?7:8);
 const fixedDD=new Uint8Array(32).fill(5);
-function matchTable(raw) {
-  const n=raw.length, longest=new Uint16Array(n), distances=new Uint16Array(n), nearLen=new Uint16Array(n), nearDist=new Uint16Array(n);
-  const midLen=[new Uint16Array(n),new Uint16Array(n)], midDist=[new Uint16Array(n),new Uint16Array(n)];
-  const previous=new Int32Array(n), head=new Int32Array(65536);head.fill(-1);
-  const runs=new Uint16Array(n),runPrevious=new Int32Array(n),runHead=new Int32Array(65536),runAny=new Int32Array(65536);runHead.fill(-1);runAny.fill(-1);
-  const longHead=new Int32Array(65536);longHead.fill(-1);
+// Read native DEFLATE token positions without expanding a second pixel buffer.
+function nativeDistances(z,distances,n){
+  distances.fill(0,0,n);
+  let at=2,bits=0,hold=0,pos=0;
+  function take(n){
+    while(bits<n){hold|=z[at++]<<bits;bits+=8;}
+    const value=hold&((1<<n)-1);hold>>>=n;bits-=n;return value;
+  }
+  function tree(lengths){
+    let width=1;for(const l of lengths)width=Math.max(width,l);
+    const data=new Uint16Array(1<<width),canonical=codes(lengths);
+    for(let s=0;s<lengths.length;s++)if(lengths[s]){
+      const l=lengths[s],value=(s<<5)|l;
+      for(let i=canonical[s];i<data.length;i+=1<<l)data[i]=value;
+    }
+    return {data,width,mask:data.length-1};
+  }
+  function symbol(t){
+    while(bits<t.width){hold|=z[at++]<<bits;bits+=8;}
+    const value=t.data[hold&t.mask],l=value&31;
+    if(!l)throw Error('Invalid native Huffman code');
+    hold>>>=l;bits-=l;return value>>>5;
+  }
+  let final=0;
+  do{
+    final=take(1);const mode=take(2);
+    if(mode===0){
+      take(bits&7);let count=take(16);take(16);pos+=count;
+      while(count && bits>=8){take(8);count--;}
+      at+=count;continue;
+    }
+    let lt,dt;
+    if(mode===1){lt=tree(fixedLL);dt=tree(fixedDD);}
+    else if(mode===2){
+      const nl=take(5)+257,nd=take(5)+1,nc=take(4)+4,cl=new Uint8Array(19);
+      for(let i=0;i<nc;i++)cl[codeOrder[i]]=take(3);
+      const ct=tree(cl),lengths=new Uint8Array(nl+nd);let p=0;
+      while(p<lengths.length){
+        const s=symbol(ct);
+        if(s<16)lengths[p++]=s;
+        else {
+          const count=s===16?take(2)+3:s===17?take(3)+3:take(7)+11;
+          const value=s===16?lengths[p-1]:0;lengths.fill(value,p,p+count);p+=count;
+        }
+      }
+      lt=tree(lengths.subarray(0,nl));dt=tree(lengths.subarray(nl));
+    }else throw Error('Invalid native DEFLATE block');
+    for(;;){
+      const s=symbol(lt);if(s===256)break;
+      if(s<256){pos++;continue;}
+      const k=s-257,length=lengthBase[k]+take(lengthBits[k]),dc=symbol(dt),d=distanceBase[dc]+take(distanceBits[dc]);
+      distances.fill(d,pos,pos+length);pos+=length;
+    }
+  }while(!final);
+  if(pos!==n)throw Error('Native token length mismatch');
+}
+const thresholds=[3,6,12,24,64,130];
+function matchTable(raw,seeds) {
+  const n=raw.length,longest=buffer('longest',n,Uint16Array),distances=buffer('distances',n,Uint16Array);
+  const subD=thresholds.map((_,i)=>buffer('subD'+i,n,Uint16Array));
+  // Screening retains copies of its winners, so these six filter buffers are
+  // free until the next image. Their byte storage fits length minus three.
+  const subL=thresholds.map((_,i)=>buffer(i===5?'filterSum':'filter'+i,n,Uint8Array));
+  longest.fill(0,0,n);for(const d of subD)d.fill(0,0,n);
+  function put(p,l,d){
+    // A longer, nearer match already covers every threshold this one could.
+    if(l<3 || (l<=longest[p] && d>=distances[p]))return;
+    if(l>longest[p] || (l===longest[p]&&d<distances[p])){longest[p]=l;distances[p]=d;}
+    if(subD[0][p]===d && subL[0][p]===l-3)return;
+    for(let k=0;k<thresholds.length&&thresholds[k]<=l;k++){
+      const old=subD[k][p];
+      if(!old || d<old || (d===old&&l>subL[k][p]+3)){subD[k][p]=d;subL[k][p]=l-3;}
+    }
+  }
+  const previous=buffer('prev',65536,Int32Array),head=buffer('head',65536,Int32Array);head.fill(-1);
+  const runs=buffer('runs',n,Uint16Array),runPrevious=buffer('runPrev',65536,Int32Array),runHead=buffer('runHead',65536,Int32Array),runAny=buffer('runAny',65536,Int32Array);runHead.fill(-1);runAny.fill(-1);
+  const longHead=buffer('longHead',65536,Int32Array);longHead.fill(-1);
+  const view=new DataView(raw.buffer,raw.byteOffset,raw.length);
+  function extend(p,q,l,max){
+    if(l<max && raw[p+l]===raw[q+l]){
+      l++;
+      while(l+4<=max && view.getUint32(p+l,true)===view.getUint32(q+l,true))l+=4;
+      while(l<max && raw[p+l]===raw[q+l])l++;
+    }
+    return l;
+  }
+  const native=buffer('nativeD',n,Uint16Array);
+  for(const z of seeds){
+    nativeDistances(z,native,n);let rd=0,rl=0;
+    for(let p=n-1;p>=0;p--){
+      const d=native[p];if(!d){rd=0;rl=0;continue;}
+      const l=extend(p,p-d,d===rd?Math.min(258,rl+1):1,Math.min(258,n-p));
+      put(p,l,d);rd=d;rl=l;
+    }
+  }
   let rolling=0,factor=1;
   for(let i=0;i<8;i++){rolling=(Math.imul(rolling,31)+(raw[i]??0))>>>0;if(i<7)factor=Math.imul(factor,31);}
   for(let p=n-1;p>=0;p--)runs[p]=p+1<n && raw[p]===raw[p+1]?Math.min(258,runs[p+1]+1):1;
-  const chain=n<=1200000?256:n<=2500000?128:64;
+  // Native seeds supply long matches; keep additional collision searches short.
+  const chain=16;
   let oldLen=0,oldDist=0,runStart=0;
   for(let p=0;p+2<n;p++){
     if(p>0 && raw[p]!==raw[p-1])runStart=p;
     const hash=((raw[p]*251+raw[p+1])*251+raw[p+2])&65535;
-    let q=head[hash];previous[p]=q;head[hash]=p;
+    let q=head[hash];previous[p&65535]=q;head[hash]=p;
     if(runs[p]===258 && p>0 && raw[p-1]===raw[p]){
       // This is provably the nearest, maximum-length match. Maintain every
       // index for later positions, but avoid searching it again inside a run.
-      longest[p]=258;distances[p]=1;oldLen=258;oldDist=1;
+      put(p,258,1);oldLen=258;oldDist=1;
       const rh=(hash^Math.imul(258,40503))&65535;
-      runPrevious[p]=runHead[rh];runHead[rh]=p;
+      runPrevious[p&65535]=runHead[rh];runHead[rh]=p;
       runAny[rh]=p;
       if(p+8<=n){
         longHead[(rolling^(rolling>>>16))&65535]=p;
@@ -331,30 +434,28 @@ function matchTable(raw) {
       continue;
     }
     const max=Math.min(258,n-p), floor=Math.max(0,p-32768);
-    let best=2,dist=0,frontier=2,found=0;
+    let best=longest[p]||2,dist=longest[p]?distances[p]:0,frontier=2;
     if(oldLen>3 && p>=oldDist){
       // A previous match remains valid, one byte shorter, at the next position.
-      best=oldLen-1;dist=oldDist;
-      while(best<max && raw[p+best]===raw[p+best-dist])best++;
+      let l=oldLen-1;l=extend(p,p-oldDist,l,max);put(p,l,oldDist);
+      if(l>best || (l===best&&oldDist<dist)){best=l;dist=oldDist;}
     }
-    for(let steps=0;q>=floor && q>=0 && steps<chain;steps++,q=previous[q]){
+    for(let steps=0;q>=floor && q>=0 && steps<chain;steps++,q=previous[q&65535]){
       const d=p-q;
       if(best===max && d>=dist)break;
       if(raw[q]!==raw[p] || raw[q+1]!==raw[p+1] || raw[q+2]!==raw[p+2])continue;
       if(frontier<max && raw[q+frontier]===raw[p+frontier]){
         let l=d===dist?best:Math.max(3,Math.min(runs[p],runs[q]));
-        while(l<max && raw[q+l]===raw[p+l])l++;
+        l=extend(p,q,l,max);
         if(l>frontier){
-          if(found===0){nearLen[p]=l;nearDist[p]=d;}
-          else {const slot=Math.min(1,found-1);midLen[slot][p]=l;midDist[slot][p]=d;}
-          found++;frontier=l;
+          put(p,l,d);frontier=l;
           if(l>best || (l===best && d<dist)){best=l;dist=d;}
         }
       }
       if(frontier===max)break;
       // Within the current constant run, all older starts have the same
       // match end and a greater distance than its nearest start. Skip them.
-      if(q>=runStart && runs[p]>=3)q=runStart;
+      if(q>=runStart && runs[p]>=3){if(runStart<floor)break;q=runStart;}
     }
     // A second index distinguishes the ends of long constant runs. Otherwise
     // hundreds of identical three-byte hashes can hide a matching earlier row.
@@ -363,13 +464,13 @@ function matchTable(raw) {
       if(any>=floor && any>=0 && runs[any]===runs[p] && raw[any]===raw[p] && runs[p]>best){best=runs[p];dist=p-any;}
       // A longer match must also agree on the first byte after the run.
       const rh=(base^(runs[p]<258?Math.imul(raw[p+runs[p]]??0,167):0))&65535;
-      let q=runHead[rh];runPrevious[p]=q;runHead[rh]=p;
-      for(let steps=0;q>=floor && q>=0 && steps<chain;steps++,q=runPrevious[q]){
+      let q=runHead[rh];runPrevious[p&65535]=q;runHead[rh]=p;
+      for(let steps=0;q>=floor && q>=0 && steps<chain;steps++,q=runPrevious[q&65535]){
         const d=p-q;
         if(best===max && d>=dist)break;
         if(runs[q]!==runs[p] || raw[q]!==raw[p] || raw[q+Math.min(best,max-1)]!==raw[p+Math.min(best,max-1)])continue;
         let l=runs[p];
-        while(l<max && raw[q+l]===raw[p+l])l++;
+        l=extend(p,q,l,max);
         if(l>best || (l===best && d<dist)){best=l;dist=d;}
       }
     }
@@ -377,24 +478,22 @@ function matchTable(raw) {
       const key=(rolling^(rolling>>>16))&65535,q=longHead[key];longHead[key]=p;
       if(q>=floor && q>=0 && (best<max || p-q<dist)){
         let l=p-q===dist?best:Math.min(runs[p],runs[q]);
-        while(l<max && raw[p+l]===raw[q+l])l++;
+        l=extend(p,q,l,max);
         // The hash is only an index, so verify the skipped prefix as well.
         if(l>=8){
           let valid=true;for(let j=0;j<Math.min(8,l);j++)if(raw[p+j]!==raw[q+j]){valid=false;break;}
           if(valid){
             if(l>best || (l===best && p-q<dist)){best=l;dist=p-q;}
-            else if(p-q<dist && l>midLen[1][p]){midLen[1][p]=l;midDist[1][p]=p-q;}
+            put(p,l,p-q);
           }
         }
       }
       rolling=(Math.imul((rolling-Math.imul(raw[p],factor))|0,31)+(raw[p+8]??0))>>>0;
     }
-    if(best>=3){longest[p]=best;distances[p]=dist;}
-    if(nearDist[p]===dist)nearLen[p]=0;
-    for(let k=0;k<2;k++)if(midDist[k][p]===dist)midLen[k][p]=0;
+    put(p,best,dist);
     oldLen=best;oldDist=dist;
   }
-  return {longest,distances,nearLen,nearDist,midLen,midDist};
+  return {longest,distances,subD,subL};
 }
 function frequencies(tokens) {
   const lf=new Uint32Array(286),df=new Uint32Array(30);lf[256]=1;
@@ -405,40 +504,66 @@ function frequencies(tokens) {
   return {lf,df};
 }
 function greedy(raw,m) {
-  const v=new Uint16Array(raw.length),d=new Uint16Array(raw.length);let count=0;
+  let v=buffer('tokensV',Math.min(raw.length,262144),Uint16Array),d=buffer('tokensD',Math.min(raw.length,262144),Uint16Array),count=0;
   for(let p=0;p<raw.length;){
+    if(count===v.length){const nv=buffer('tokensV',Math.min(raw.length,v.length*2),Uint16Array),nd=buffer('tokensD',Math.min(raw.length,d.length*2),Uint16Array);nv.set(v);nd.set(d);v=nv;d=nd;}
     const l=m.longest[p];
     if(l>=3 && !(p+1<raw.length && m.longest[p+1]>l+1)){v[count]=l;d[count++]=m.distances[p];p+=l;}
-    else v[count++]=raw[p++];
+    else {v[count]=raw[p++];d[count++]=0;}
   }
   return {v,d,count};
 }
 const parseLengths=lengthBase;
 function optimal(raw,m,ll,dd) {
-  const n=raw.length, cost=new Int32Array(n+1), choice=new Uint16Array(n), distance=new Uint16Array(n);
+  // Matching is complete: its run lengths and native seed distances are dead.
+  // Reuse those buffers for DP decisions instead of retaining two more arrays.
+  const n=raw.length,cost=buffer('cost',512,Int32Array),choice=buffer('runs',n,Uint16Array),distance=buffer('nativeD',n,Uint16Array);cost[n&511]=0;
   const lc=new Uint8Array(259),dc=new Uint8Array(32769);
-  for(let l=3;l<=258;l++)lc[l]=(ll[lenSymbol[l]]||15)+lenExtra[l];
-  for(let d=1;d<=32768;d++)dc[d]=(dd[distSymbol[d]]||15)+distExtra[d];
+  for(let l=3;l<=258;l++)lc[l]=(ll[lenSymbol[l]]||120)+lenExtra[l]*8;
+  for(let d=1;d<=32768;d++)dc[d]=(dd[distSymbol[d]]||120)+distExtra[d]*8;
+  const minOther=new Uint8Array(259),minAll=new Uint8Array(259);
+  for(let l=3,cheapest=255,k=0;l<=258;l++){
+    while(k<parseLengths.length && parseLengths[k]<l){cheapest=Math.min(cheapest,lc[parseLengths[k++]]);}
+    minOther[l]=cheapest;minAll[l]=Math.min(cheapest,lc[l]);
+  }
+  const queue=new Int32Array(512);let front=0,back=0;
   for(let p=n-1;p>=0;p--){
-    let best=cost[p+1]+(ll[raw[p]]||15), length=1, dist=0;
+    if(p+3<=n){
+      while(front!==back && queue[front&511]>p+258)front++;
+      while(front!==back && cost[queue[(back-1)&511]&511]>=cost[(p+3)&511])back--;
+      queue[back++&511]=p+3;
+    }
+    let best=cost[(p+1)&511]+(ll[raw[p]]||120), length=1, dist=0;
     if(m.longest[p]>=3){
-    for(let which=0;which<4;which++){
-      const max=which===0?m.longest[p]:which===1?m.nearLen[p]:m.midLen[which-2][p];
+    let previous=0,k=0,cheapest=0x7fffffff,cheapestLength=3;
+    for(let which=0;which<=thresholds.length;which++){
+      const d=which===thresholds.length?m.distances[p]:m.subD[which][p];if(!d)continue;
+      const max=which===thresholds.length?m.longest[p]:m.subL[which][p]+3,pair=(d<<9)|max;
+      if(pair===previous)continue;previous=pair;
       if(max<3)continue;
-      const d=which===0?m.distances[p]:which===1?m.nearDist[p]:m.midDist[which-2][p], db=dc[d];
-      for(let k=0;k<parseLengths.length;k++){
-        const l=parseLengths[k];if(l>max)break;
-        const c=lc[l]+db+cost[p+l];
-        if(c<best){best=c;length=l;dist=d;}
+      const db=dc[d],future=cost[queue[front&511]&511];
+      if(future+minAll[max]+db>=best)continue;
+      const full=lc[max]+db+cost[(p+max)&511];
+      if(full<best && full<future+minOther[max]+db){best=full;length=max;dist=d;continue;}
+      // Distinct sub-length entries have increasing lengths: an earlier
+      // cheaper entry would otherwise also qualify for this threshold.
+      // Share the prefix minimum instead of scanning it for every distance.
+      while(k<parseLengths.length && parseLengths[k]<=max){
+        const l=parseLengths[k++],price=lc[l]+cost[(p+l)&511];
+        if(price<cheapest){cheapest=price;cheapestLength=l;}
       }
-      const c=lc[max]+db+cost[p+max];
+      if(cheapest+db<best){best=cheapest+db;length=cheapestLength;dist=d;}
+      const c=lc[max]+db+cost[(p+max)&511];
       if(c<best){best=c;length=max;dist=d;}
     }
     }
-    cost[p]=best;choice[p]=length;distance[p]=dist;
+    cost[p&511]=best;choice[p]=length;distance[p]=dist;
   }
-  const v=new Uint16Array(n),d=new Uint16Array(n);let count=0;
-  for(let p=0;p<n;){const l=choice[p];v[count]=l===1?raw[p]:l;d[count++]=distance[p];p+=l;}
+  let v=buffer('tokensV',Math.min(n,262144),Uint16Array),d=buffer('tokensD',Math.min(n,262144),Uint16Array),count=0;
+  for(let p=0;p<n;){
+    if(count===v.length){const nv=buffer('tokensV',Math.min(n,v.length*2),Uint16Array),nd=buffer('tokensD',Math.min(n,d.length*2),Uint16Array);nv.set(v);nd.set(d);v=nv;d=nd;}
+    const l=choice[p];v[count]=l===1?raw[p]:l;d[count++]=distance[p];p+=l;
+  }
   return {v,d,count};
 }
 function splitBlocks(tokens) {
@@ -466,13 +591,13 @@ function splitBlocks(tokens) {
     for(let i=0;i<286;i++){l[i]=prefixL[b][i]-prefixL[a][i];fixed+=l[i]*fixedLL[i];}
     for(let i=0;i<30;i++){dist[i]=prefixD[b][i]-prefixD[a][i];fixed+=dist[i]*5;}
     l[256]=1;
-    const tree=dynamicTree(l,dist), extras=prefixE[b]-prefixE[a];
+    const tree=dynamicTree(l,dist,false), extras=prefixE[b]-prefixE[a];
     fixed+=extras;
     const dynamic=tree.cost+extras;
     const from=positions[boundaries[a]],to=positions[boundaries[b]],bytes=to-from;
     const stored=bytes*8+Math.max(1,Math.ceil(bytes/65535))*40;
     const mode=dynamic<=fixed && dynamic<=stored?2:fixed<=stored?1:0;
-    const result={a,b,start:boundaries[a],end:boundaries[b],from,to,mode,cost:Math.min(dynamic,fixed,stored),tree};
+    const result={a,b,start:boundaries[a],end:boundaries[b],from,to,mode,cost:Math.min(dynamic,fixed,stored)};
     cache.set(key,result);return result;
   }
   function divide(a,b){
@@ -483,7 +608,12 @@ function splitBlocks(tokens) {
     }
     return cut<0?[whole]:[...divide(a,cut),...divide(cut,b)];
   }
-  return divide(0,boundaries.length-1);
+  return divide(0,boundaries.length-1).map(block=>{
+    const l=new Uint32Array(286),d=new Uint32Array(30);
+    for(let i=0;i<286;i++)l[i]=prefixL[block.b][i]-prefixL[block.a][i];l[256]=1;
+    for(let i=0;i<30;i++)d[i]=prefixD[block.b][i]-prefixD[block.a][i];
+    return {...block,tree:dynamicTree(l,d)};
+  });
 }
 function emitDeflate(raw,tokens,blocks) {
   const writer=new BitStream();
@@ -526,37 +656,45 @@ function emitDeflate(raw,tokens,blocks) {
   const out=Buffer.alloc(writer.data.length+6);out[0]=0x78;out[1]=0xda;out.set(writer.data,2);out.writeUInt32BE((b*65536+a)>>>0,out.length-4);
   return out;
 }
-function customDeflate(raw) {
+function customDeflate(raw,seeds) {
   if(raw.length===0)return emitDeflate(raw,{v:[],d:[],count:0},[{mode:1,start:0,end:0}]);
-  const m=matchTable(raw);let tokens=greedy(raw,m),previousLL=null,previousDD=null;
-  const iterations=raw.length<=1200000?4:raw.length<=2500000?3:2;
+  const m=matchTable(raw,seeds);let tokens=greedy(raw,m),previousLL=null,previousDD=null;
+  // Two passes retain large-image quality while bounding the whole-set wall.
+  const iterations=2;
   for(let i=0;i<iterations;i++){
     const f=frequencies(tokens);
-    const ll=huffman(f.lf),dd=huffman(f.df);
-    if(previousLL && ll.every((v,k)=>v===previousLL[k]) && dd.every((v,k)=>v===previousDD[k]))continue;
+    function entropy(freq){
+      let total=0;for(const n of freq)total+=n;
+      const out=new Uint8Array(freq.length);
+      for(let k=0;k<freq.length;k++)out[k]=freq[k]?Math.max(1,Math.min(120,Math.round(8*Math.log2(total/freq[k])))):120;
+      return out;
+    }
+    const ll=entropy(f.lf),dd=entropy(f.df);
+    if(previousLL && ll.every((v,k)=>v===previousLL[k]) && dd.every((v,k)=>v===previousDD[k]))break;
     tokens=optimal(raw,m,ll,dd);
     previousLL=ll;previousDD=dd;
   }
   const blocks=splitBlocks(tokens);
   return emitDeflate(raw,tokens,blocks);
 }
-function squeeze(image) {
+async function squeeze(image) {
   const {w,h,rgba} = image;
+  workspaceCapacity=Math.max(workspaceCapacity,h*(w*4+1)+1);
   let best = null;
   const screens = [];
   function sameSamples(a,b){return a.bpp===b.bpp && a.samples.length===b.samples.length && Buffer.from(a.samples.buffer,a.samples.byteOffset,a.samples.length).equals(Buffer.from(b.samples.buffer,b.samples.byteOffset,b.samples.length));}
-  for (const f of forms(rgba)) {
-    let local = null;
-    const equivalent=screens.find(s=>sameSamples(s.f,f));
-    if(equivalent)local={f,raw:equivalent.raw,z:equivalent.z,size:equivalent.z.length+overhead(f)};
-    else {
-      for (const raw of scanFilters(f,w,h)) {
-        const z = deflateSync(raw,{level:6});
-        const size = z.length + overhead(f);
-        if (!local || size < local.size) local = {f,raw,z,size};
-      }
-    }
-    screens.push(local);
+  let cheap=[];
+  for(const f of forms(rgba)){
+    const raws=scanFilters(f,w,h),zero=Buffer.from(raws[0]),z=deflateSync(zero,{level:6});
+    screens.push({f,raw:zero,z,size:z.length+overhead(f)});
+    const local=raws.map((raw,path)=>({f,path,size:deflateSync(raw,{level:2}).length+overhead(f),raw}));
+    const selected=[...cheap,...local].sort((a,b)=>a.size-b.size).slice(0,2);
+    cheap=selected.map(entry=>cheap.includes(entry)?entry:{...entry,raw:entry.path===0?zero:Buffer.from(entry.raw)});
+  }
+  for(const candidate of cheap){
+    if(candidate.path===0)continue;
+    const index=screens.findIndex(s=>s.f===candidate.f),z=deflateSync(candidate.raw,{level:6}),size=z.length+overhead(candidate.f);
+    if(size<screens[index].size)screens[index]={f:candidate.f,raw:candidate.raw,z,size};
   }
   screens.sort((a,b) => a.size-b.size);
   best = screens[0];
@@ -564,24 +702,30 @@ function squeeze(image) {
   for (const candidate of screens.slice(0,2)) {
     if (candidate.size > screens[0].size*1.015) continue;
     const equivalent=refined.find(s=>sameSamples(s.f,candidate.f));
-    const raw = equivalent?equivalent.raw:refine(candidate.f,w,h), z = equivalent?equivalent.z:deflateSync(raw,{level:6});
+    const raw = equivalent?equivalent.raw:await refine(candidate.f,w,h), z = equivalent?equivalent.z:deflateSync(raw,{level:6});
     refined.push({f:candidate.f,raw,z});
     const size = z.length+overhead(candidate.f);
     if (size < best.size) best = {f:candidate.f,raw,z,size};
   }
+  const seeds=[best.z];
   for (const strategy of [constants.Z_DEFAULT_STRATEGY,constants.Z_FILTERED]) {
     const z = deflateSync(best.raw,{level:9,memLevel:9,strategy});
+    if(strategy===constants.Z_DEFAULT_STRATEGY)seeds.push(z);
     if (z.length < best.z.length) best.z = z;
   }
-  const custom=customDeflate(best.raw);
+  const custom=customDeflate(best.raw,seeds);
   if(custom.length<best.z.length)best.z=custom;
   return png(w,h,best.f,best.z);
 }
+
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(input).sort()) {
   const image = decode(readFileSync(join(input, id, 'image.png')));
-  const result = squeeze(image);
+  const result = await squeeze(image);
   mkdirSync(join(output, id), { recursive: true });
   writeFileSync(join(output, id, 'image.png'), result);
+  // Drain native close callbacks between independent images. This never
+  // selects or budgets compression work; all searches remain input-bounded.
+  await new Promise(resolve=>setImmediate(resolve));
 }
